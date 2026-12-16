@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { allowedSenderDomains, parseEngagementEvent } from "./event.ts";
-import { resendWebhook } from "./handler.ts";
+import { resendWebhook, WebhookConfigurationError } from "./handler.ts";
 import { verifiedEventId } from "./signature.ts";
 
 const encoder = new TextEncoder();
@@ -99,6 +99,7 @@ Deno.test(
   "filters exact sender domains including display names and configured domains",
   () => {
     const domains = allowedSenderDomains();
+    assert.deepEqual(allowedSenderDomains(""), domains);
     assert.ok(parseEngagementEvent(payload, eventId, domains));
     for (const from of [
       "invites@getconcord.ai",
@@ -173,7 +174,7 @@ for (const type of [
 Deno.test("clicks use the click timestamp and group by host and path", () => {
   const links = [
     "https://app.getconcord.ai/dashboard/agents?utm_source=first#section",
-    "https://app.getconcord.ai/dashboard/agents?utm_source=second&private=token",
+    "https://app.getconcord.ai/dashboard/magic-link-token?private=another-token#fragment",
   ];
 
   for (const link of links) {
@@ -191,7 +192,7 @@ Deno.test("clicks use the click timestamp and group by host and path", () => {
       allowedSenderDomains(),
     );
     assert.ok(result);
-    assert.equal(result.event.link, "app.getconcord.ai/dashboard/agents");
+    assert.equal(result.event.link, "app.getconcord.ai/dashboard");
     assert.equal(result.event.occurred_at, "2026-12-16T14:29:58.000Z");
     assert.deepEqual(result.recipients, ["first.person@gmail.com"]);
   }
@@ -260,7 +261,7 @@ Deno.test(
 Deno.test(
   "the handler acknowledges ignored email and surfaces retryable write failures",
   async () => {
-    const errors: (string | undefined)[] = [];
+    const errors: unknown[] = [];
     const handler = resendWebhook({
       secret,
       allowedDomains: allowedSenderDomains(),
@@ -270,7 +271,11 @@ Deno.test(
           "first.person@gmail.com",
           "second.person@example.com",
         ]);
-        return Promise.reject(new Error("Sensitive database error"));
+        return Promise.reject({
+          code: "23514",
+          details: "first.person@gmail.com",
+          message: "Sensitive database error",
+        });
       },
       logError: (id) => errors.push(id),
     });
@@ -298,7 +303,9 @@ Deno.test(
     );
     assert.equal(failedResponse.status, 500);
     assert.equal(await failedResponse.text(), "Webhook processing failed");
-    assert.deepEqual(errors, [emailId]);
+    assert.deepEqual(errors, [
+      { emailId, errorClass: "database", code: "23514" },
+    ]);
   },
 );
 
@@ -322,4 +329,83 @@ Deno.test("the handler acknowledges a committed event", async () => {
   );
   assert.equal(response.status, 200);
   assert.deepEqual(written, [eventId]);
+});
+
+Deno.test(
+  "acknowledges malformed signed events with redacted warnings",
+  async () => {
+    const warnings: unknown[] = [];
+    const handler = resendWebhook({
+      secret,
+      allowedDomains: allowedSenderDomains(),
+      record: () => assert.fail("Unexpected write"),
+      logWarning: (reason, id) => warnings.push({ reason, emailId: id }),
+      logError: () => assert.fail("Unexpected retryable error"),
+    });
+
+    for (const body of [
+      "{",
+      JSON.stringify({ ...payload, data: { ...payload.data, email_id: null } }),
+      JSON.stringify({
+        ...payload,
+        data: { ...payload.data, to: ["invalid address"] },
+      }),
+    ]) {
+      const response = await handler(
+        new Request("https://example.test", {
+          method: "POST",
+          body,
+          headers: await signedHeaders(body, Date.now()),
+        }),
+      );
+      assert.equal(response.status, 200);
+    }
+
+    assert.deepEqual(warnings, [
+      { reason: "invalid_json", emailId: undefined },
+      { reason: "missing_email_id", emailId: undefined },
+      { reason: "invalid_recipients", emailId },
+    ]);
+  },
+);
+
+Deno.test(
+  "rejects an oversized Content-Length before reading the body",
+  async () => {
+    const handler = resendWebhook({
+      secret,
+      allowedDomains: allowedSenderDomains(),
+      record: () => assert.fail("Unexpected write"),
+    });
+    const request = new Request("https://example.test", {
+      method: "POST",
+      headers: { "Content-Length": String(256 * 1024 + 1) },
+    });
+    request.arrayBuffer = () => assert.fail("Unexpected read");
+    assert.equal((await handler(request)).status, 413);
+  },
+);
+
+Deno.test("configuration failures stay retryable", async () => {
+  const errors: unknown[] = [];
+  const body = JSON.stringify(payload);
+  const headers = await signedHeaders(body, Date.now());
+  for (const configuredSecret of [undefined, secret]) {
+    const handler = resendWebhook({
+      secret: configuredSecret,
+      allowedDomains: allowedSenderDomains(),
+      record: () => {
+        throw new WebhookConfigurationError();
+      },
+      logError: (error) => errors.push(error),
+    });
+    const response = await handler(
+      new Request("https://example.test", { method: "POST", body, headers }),
+    );
+    assert.equal(response.status, 500);
+  }
+  assert.deepEqual(errors, [
+    { emailId: undefined, errorClass: "configuration", code: undefined },
+    { emailId, errorClass: "configuration", code: undefined },
+  ]);
 });

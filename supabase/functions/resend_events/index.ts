@@ -2,7 +2,7 @@ import { emailContactInfo } from "../_shared/emailContacts.ts";
 import { extractMailContactData } from "../_shared/extractMailContactData.ts";
 import { supabaseAdmin } from "../_shared/supabaseAdmin.ts";
 import { allowedSenderDomains } from "./event.ts";
-import { resendWebhook } from "./handler.ts";
+import { resendWebhook, WebhookConfigurationError } from "./handler.ts";
 
 const salesId = Deno.env.get("ENGAGEMENT_SALES_ID")?.trim();
 
@@ -14,7 +14,7 @@ Deno.serve(
     ),
     async record(recipients, event) {
       if (salesId && !/^[1-9]\d*$/.test(salesId)) {
-        throw new Error("Invalid ENGAGEMENT_SALES_ID");
+        throw new WebhookConfigurationError();
       }
       const contacts = extractMailContactData(
         recipients.map((email) => ({ Email: email, Name: "" })),
@@ -31,9 +31,8 @@ Deno.serve(
           if (error) throw error;
         }),
       );
-      if (results.some((result) => result.status === "rejected")) {
-        throw new Error("Could not record engagement");
-      }
+      const failure = results.find((result) => result.status === "rejected");
+      if (failure) throw failure.reason;
     },
   }),
 );

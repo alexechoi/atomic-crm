@@ -3,17 +3,22 @@
 Resend sends signed events directly to Atomic CRM. The function adds one note per
 Resend email and CRM contact and keeps the note current as new events arrive.
 If an event lists multiple recipients, the function records it for each contact
-once. The event payload supplies the recipient list for attribution.
+once. The event payload supplies the recipient list for attribution. Engagement
+notes appear on contact pages and stay out of the dashboard and activity log.
 
 ## Deploy to Concord CRM
 
-From an approved revision containing the migration and function, using the
-Supabase CLI:
+From an approved revision, preview and apply both migrations in order before
+deploying the Edge Functions.
+
+1. `20261216165803_email_engagement.sql`
+2. `20261216175842_initialize_last_seen_from_contact_note.sql`
 
 ```sh
 supabase link --project-ref iwnhxhygtmqmkuxplohq
 supabase db push --dry-run
 supabase db push
+supabase functions deploy merge_contacts --project-ref iwnhxhygtmqmkuxplohq
 supabase functions deploy resend_events --no-verify-jwt --project-ref iwnhxhygtmqmkuxplohq
 ```
 
@@ -52,7 +57,7 @@ note ID and counts stay the same.
 ## Local tests
 
 With Deno installed, run the webhook tests from the repository root. Run the
-database tests against a local Supabase instance after applying the migration.
+database tests against a local Supabase instance after applying both migrations.
 
 ```sh
 deno test --no-lock supabase/functions/resend_events/webhook_test.ts

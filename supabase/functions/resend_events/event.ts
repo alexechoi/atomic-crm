@@ -25,9 +25,25 @@ export type EngagementEvent = {
   bounce_type: string | null;
 };
 
+type InvalidEventReason =
+  | "invalid_payload"
+  | "missing_email_id"
+  | "invalid_sender"
+  | "invalid_recipients"
+  | "invalid_timestamp";
+
+export class InvalidEngagementEvent extends Error {
+  constructor(
+    readonly reason: InvalidEventReason,
+    readonly emailId?: string,
+  ) {
+    super(reason);
+  }
+}
+
 export function allowedSenderDomains(config?: string): ReadonlySet<string> {
   return new Set(
-    (config ?? "updates.getconcord.ai")
+    (config || "updates.getconcord.ai")
       .split(",")
       .map((domain) => domain.trim().toLowerCase())
       .filter(Boolean),
@@ -67,7 +83,8 @@ function displayLink(value: unknown) {
   try {
     const url = new URL(value);
     if (url.protocol === "https:" || url.protocol === "http:") {
-      return `${url.host}${url.pathname === "/" ? "" : url.pathname}`;
+      const firstSegment = url.pathname.split("/")[1];
+      return firstSegment ? `${url.host}/${firstSegment}` : url.host;
     }
   } catch {
     // An unparseable URL does not prevent us from recording the click time.
@@ -81,34 +98,32 @@ export function parseEngagementEvent(
   allowedDomains: ReadonlySet<string>,
 ): { recipients: string[]; event: EngagementEvent } | null {
   const payload = asObject(input);
+  const type = text(payload.type);
+  if (!type) throw new InvalidEngagementEvent("invalid_payload");
+  if (!supportedTypes.has(type)) return null;
+
   const data = asObject(payload.data);
   const sender = emailAddress(data.from);
-  const senderDomain = sender?.split("@")[1];
-  const type = text(payload.type);
-  if (
-    !senderDomain ||
-    !allowedDomains.has(senderDomain) ||
-    !type ||
-    !supportedTypes.has(type)
-  ) {
-    return null;
+  if (sender && !allowedDomains.has(sender.split("@")[1])) return null;
+
+  const emailId = text(data.email_id);
+  if (!emailId || !/^[a-zA-Z0-9_-]{1,128}$/.test(emailId)) {
+    throw new InvalidEngagementEvent("missing_email_id");
   }
+  if (!sender) throw new InvalidEngagementEvent("invalid_sender", emailId);
 
   const click = type === "email.clicked" ? asObject(data.click) : {};
-  const emailId = text(data.email_id);
   const emailCreatedAt = timestamp(data.created_at);
   const occurredAt =
     timestamp(click.timestamp) ??
     timestamp(payload.created_at) ??
     emailCreatedAt;
   const recipients = Array.isArray(data.to) ? data.to.map(emailAddress) : [];
-  if (
-    !emailId ||
-    !occurredAt ||
-    !recipients.length ||
-    !recipients.every((email) => email !== null)
-  ) {
-    throw new Error("Invalid Resend email event");
+  if (!occurredAt) {
+    throw new InvalidEngagementEvent("invalid_timestamp", emailId);
+  }
+  if (!recipients.length || !recipients.every((email) => email !== null)) {
+    throw new InvalidEngagementEvent("invalid_recipients", emailId);
   }
 
   const tags = Object.fromEntries(
