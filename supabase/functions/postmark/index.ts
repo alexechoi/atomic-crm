@@ -9,7 +9,7 @@ import {
   getForwardedMailContent,
   stripSubjectForwardingPrefix,
 } from "./forwardedParser.ts";
-import { extractMailContactData } from "./extractMailContactData.ts";
+import { extractMailContactData } from "../_shared/extractMailContactData.ts";
 import { getExpectedAuthorization } from "./getExpectedAuthorization.ts";
 import { getNoteContent } from "./getNoteContent.ts";
 import {

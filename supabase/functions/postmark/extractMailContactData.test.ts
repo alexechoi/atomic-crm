@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   extractMailContactData,
   extractCompanyName,
-} from "./extractMailContactData";
+} from "../_shared/extractMailContactData";
 
 describe("extractMailContactData", () => {
   it("extracts first name, last name, email, domain, company name, and website when Name is provided", () => {
