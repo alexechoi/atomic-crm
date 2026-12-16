@@ -59,7 +59,8 @@ create table public.contact_notes (
     date timestamp with time zone default now(),
     sales_id bigint,
     status text,
-    attachments jsonb[]
+    attachments jsonb[],
+    track_activity boolean not null default true
 );
 
 create table public.deals (
