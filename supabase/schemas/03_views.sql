@@ -43,6 +43,7 @@ select
     null::json as deal_note
 from public.contact_notes cn
     left join public.contacts co on co.id = cn.contact_id
+where cn.track_activity
 union all
 select
     ('deal.' || d.id || '.created') as id,

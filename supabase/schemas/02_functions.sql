@@ -186,7 +186,9 @@ CREATE OR REPLACE FUNCTION "public"."handle_contact_note_created_or_updated"() R
     AS $$
 begin
   if new.track_activity then
-    update public.contacts set last_seen = new.date where contacts.id = new.contact_id and contacts.last_seen < new.date;
+    update public.contacts set last_seen = new.date
+    where contacts.id = new.contact_id
+      and (contacts.last_seen is null or contacts.last_seen < new.date);
   end if;
   return new;
 end;
@@ -293,7 +295,13 @@ DECLARE
   email_map jsonb;
   phone_map jsonb;
 BEGIN
-  -- Fetch both contacts
+  IF loser_id = winner_id THEN
+    RAISE EXCEPTION 'Cannot merge a contact with itself';
+  END IF;
+
+  -- Lock in ID order before moving records or reading the contact data.
+  PERFORM id FROM contacts WHERE id IN (loser_id, winner_id) ORDER BY id FOR UPDATE;
+
   SELECT * INTO winner_contact FROM contacts WHERE id = winner_id;
   SELECT * INTO loser_contact FROM contacts WHERE id = loser_id;
 
@@ -303,6 +311,8 @@ BEGIN
 
   -- 1. Reassign tasks from loser to winner
   UPDATE tasks SET contact_id = winner_id WHERE contact_id = loser_id;
+
+  PERFORM private.merge_email_engagement(loser_id, winner_id);
 
   -- 2. Reassign contact notes from loser to winner
   UPDATE contact_notes SET contact_id = winner_id WHERE contact_id = loser_id;

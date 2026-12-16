@@ -107,6 +107,7 @@ export type Contact = {
 
 export type ContactNote = {
   contact_id: Identifier;
+  track_activity?: boolean;
   text: string;
   date: string;
   sales_id: Identifier;

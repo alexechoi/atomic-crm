@@ -1,5 +1,9 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
-import { sql, type Selectable } from "https://esm.sh/kysely@0.27.2";
+import {
+  sql,
+  type Selectable,
+  type SqlBool,
+} from "https://esm.sh/kysely@0.27.2";
 import { db, type ContactsTable, CompiledQuery } from "../_shared/db.ts";
 import { corsHeaders, OptionsMiddleware } from "../_shared/cors.ts";
 import { createErrorResponse } from "../_shared/utils.ts";
@@ -37,30 +41,35 @@ function mergeObjectArraysUnique<T>(
 function mergeContactData(winner: Contact, loser: Contact) {
   // Merge emails
   const mergedEmails = mergeObjectArraysUnique(
-    winner.email_jsonb || [],
-    loser.email_jsonb || [],
+    Array.isArray(winner.email_jsonb) ? winner.email_jsonb : [],
+    Array.isArray(loser.email_jsonb) ? loser.email_jsonb : [],
     (email: any) => email.email,
   );
 
   // Merge phones
   const mergedPhones = mergeObjectArraysUnique(
-    winner.phone_jsonb || [],
-    loser.phone_jsonb || [],
+    Array.isArray(winner.phone_jsonb) ? winner.phone_jsonb : [],
+    Array.isArray(loser.phone_jsonb) ? loser.phone_jsonb : [],
     (phone: any) => phone.number,
   );
 
   const selectedAvatar =
-    winner.avatar && winner.avatar.src ? winner.avatar : loser.avatar;
+    winner.avatar &&
+    typeof winner.avatar === "object" &&
+    "src" in winner.avatar &&
+    winner.avatar.src
+      ? winner.avatar
+      : loser.avatar;
 
   return {
-    avatar: selectedAvatar ? (JSON.stringify(selectedAvatar) as any) : null,
+    avatar: selectedAvatar ? JSON.stringify(selectedAvatar) : null,
     gender: winner.gender ?? loser.gender,
     first_name: winner.first_name ?? loser.first_name,
     last_name: winner.last_name ?? loser.last_name,
     title: winner.title ?? loser.title,
     company_id: winner.company_id ?? loser.company_id,
-    email_jsonb: JSON.stringify(mergedEmails) as any,
-    phone_jsonb: JSON.stringify(mergedPhones) as any,
+    email_jsonb: JSON.stringify(mergedEmails),
+    phone_jsonb: JSON.stringify(mergedPhones),
     linkedin_url: winner.linkedin_url || loser.linkedin_url,
     background: winner.background ?? loser.background,
     has_newsletter: winner.has_newsletter ?? loser.has_newsletter,
@@ -85,13 +94,15 @@ async function mergeContacts(
     return await db.transaction().execute(async (trx) => {
       // Enable RLS by switching to authenticated role and setting user context
       await trx.executeQuery(CompiledQuery.raw("SET LOCAL ROLE authenticated"));
-      await trx.executeQuery(
-        CompiledQuery.raw(
-          `SELECT set_config('request.jwt.claim.sub', '${userId}', true)`,
-        ),
+      await sql`select set_config('request.jwt.claim.sub', ${userId}, true)`.execute(
+        trx,
       );
 
-      // 1. Fetch both contacts
+      // 1. Lock both contacts in ID order before fetching their merge data
+      await sql`select id from public.contacts
+        where id in (${loserId}, ${winnerId}) order by id for update`.execute(
+        trx,
+      );
       const [winner, loser] = await Promise.all([
         trx
           .selectFrom("contacts")
@@ -112,6 +123,11 @@ async function mergeContacts(
         .where("contact_id", "=", loserId)
         .execute();
 
+      // Consolidate engagement before moving the surviving notes.
+      await sql`select private.merge_email_engagement(${loserId}::bigint, ${winnerId}::bigint)`.execute(
+        trx,
+      );
+
       // 3. Reassign notes from loser to winner
       await trx
         .updateTable("contact_notes")
@@ -123,7 +139,7 @@ async function mergeContacts(
       const deals = await trx
         .selectFrom("deals")
         .selectAll()
-        .where(sql`contact_ids @> ARRAY[${loserId}]::bigint[]`)
+        .where(sql<SqlBool>`contact_ids @> ARRAY[${loserId}]::bigint[]`)
         .execute();
 
       for (const deal of deals) {
@@ -140,7 +156,7 @@ async function mergeContacts(
       }
 
       // 5. Merge and update winner contact
-      const mergedData = mergeContactData(winner as Contact, loser as Contact);
+      const mergedData = mergeContactData(winner, loser);
       await trx
         .updateTable("contacts")
         .set(mergedData)
@@ -164,11 +180,19 @@ Deno.serve(async (req: Request) =>
       UserMiddleware(req, async (req, user) => {
         // Handle POST request
         if (req.method === "POST") {
+          if (!user) return createErrorResponse(401, "Unauthorized");
           try {
             const { loserId, winnerId } = await req.json();
 
             if (!loserId || !winnerId) {
               return createErrorResponse(400, "Missing loserId or winnerId");
+            }
+
+            if (String(loserId) === String(winnerId)) {
+              return createErrorResponse(
+                400,
+                "Cannot merge a contact with itself",
+              );
             }
 
             const result = await mergeContacts(loserId, winnerId, user.id);

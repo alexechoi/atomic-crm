@@ -88,7 +88,9 @@ async function getNewContactsAndNotes(
     sort: { field: "first_seen", order: "DESC" },
   });
 
-  const recentContactNotesFilter = {} as any;
+  const recentContactNotesFilter: Record<string, unknown> = {
+    track_activity: true,
+  };
   if (filter.sales_id) {
     recentContactNotesFilter.sales_id = filter.sales_id;
   }

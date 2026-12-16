@@ -15,7 +15,7 @@ export const LatestNotes = () => {
     {
       pagination: { page: 1, perPage: 5 },
       sort: { field: "date", order: "DESC" },
-      filter: { sales_id: identity?.id },
+      filter: { sales_id: identity?.id, track_activity: true },
     },
     { enabled: Number.isInteger(identity?.id) },
   );

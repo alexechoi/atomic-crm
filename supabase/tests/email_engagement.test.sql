@@ -121,7 +121,7 @@ select is(c.last_seen, '2026-12-16 15:03Z'::timestamptz, 'only clicks advance la
 from public.contacts c join first_note f on f.contact_id = c.id;
 select is(n.text,
     E'📧 Lifecycle email: Your weekly update (weekly-digest)\n'
-    || 'Sent 16 Dec 10:02 UTC · Delivered 16 Dec 10:04 UTC · Delivery delayed 16 Dec 10:03 UTC'
+    || 'Sent 16 Dec 10:02 UTC · Delivered 16 Dec 10:04 UTC'
     || ' · Opened 2× (first 16 Dec 14:20 UTC)'
     || ' · Clicked: app.getconcord.ai/dashboard (1×), app.getconcord.ai/dashboard/agents (2×)'
     || ' · Bounced 16 Dec 16:00 UTC (Transient) · Spam complaint 16 Dec 18:00 UTC'
@@ -134,6 +134,14 @@ do $$
 begin
     perform pg_temp.record('chronological', 'email.sent', '2026-12-16 10:02Z', 'sent');
     perform pg_temp.record('chronological', 'email.delivery_delayed', '2026-12-16 10:03Z', 'delayed');
+end;
+$$;
+select ok(n.text like '%Delivery delayed%', 'shows the delay while the email is pending')
+from public.contact_notes n join public.email_engagement e on e.note_id = n.id
+where e.email_id = 'chronological';
+
+do $$
+begin
     perform pg_temp.record('chronological', 'email.delivered', '2026-12-16 10:04Z', 'delivered');
     perform pg_temp.record('chronological', 'email.opened', '2026-12-16 14:20Z', 'open-1');
     perform pg_temp.record('chronological', 'email.opened', '2026-12-16 14:30Z', 'open-2');
@@ -216,6 +224,36 @@ from public.contact_notes n join postmark_fixture f using (contact_id);
 select is(c.last_seen, '2026-12-16 11:00Z'::timestamptz, 'ordinary notes still advance last_seen')
 from public.contacts c join postmark_fixture f on f.contact_id = c.id;
 
+-- Verify ordinary notes can initialize activity on contacts created by Resend.
+do $$
+begin
+    perform pg_temp.record('note-activity', 'email.delivered', '2026-12-16 11:00Z', 'delivered',
+        p_email => 'engagement-note-activity@gmail.com');
+end;
+$$;
+create temp table note_activity_fixture as
+select contact_id, note_id from public.email_engagement where email_id = 'note-activity';
+select is(c.last_seen, null::timestamptz, 'delivery leaves a new contact without last_seen')
+from public.contacts c join note_activity_fixture f on c.id = f.contact_id;
+select is(
+    (select count(*) from public.activity_log a join note_activity_fixture f
+     on a.id = 'contactNote.' || f.note_id || '.created'),
+    0::bigint, 'engagement notes are excluded from the activity log'
+);
+create temp table manual_note as
+select public.insert_email_contact_note(
+    (select contact_id from note_activity_fixture),
+    (select id from public.sales where email = 'engagement-owner@example.test'),
+    'Manual contact note', p_date => '2026-12-16 11:30Z'
+) as id;
+select is(c.last_seen, '2026-12-16 11:30Z'::timestamptz, 'an ordinary note initializes last_seen')
+from public.contacts c join note_activity_fixture f on c.id = f.contact_id;
+select is(
+    (select count(*) from public.activity_log a join manual_note n
+     on a.id = 'contactNote.' || n.id || '.created'),
+    1::bigint, 'ordinary notes still appear in the activity log'
+);
+
 -- Force a note write to fail after the contact and engagement row are provisioned.
 reset role;
 alter table public.contact_notes add constraint reject_engagement_fixture
@@ -252,9 +290,124 @@ select throws_ok(
     $$select public.record_email_engagement('{}', '{}')$$,
     '42501', null, 'authenticated CRM users cannot invoke the write RPC'
 );
+select throws_ok(
+    $$select private.merge_email_engagement(1, 2)$$,
+    '42501', null, 'the merge helper requires an authenticated user'
+);
 reset role;
 set local role anon;
 select throws_ok($$select * from public.email_engagement$$, '42501', null, 'anon cannot read engagement');
+reset role;
+
+-- Use real webhook events and merge with the same role and claims as the Edge Function.
+set local role service_role;
+do $$
+begin
+    perform pg_temp.record('merge-shared', 'email.opened', '2026-12-16 14:00Z', 'same-open',
+        p_email => 'engagement-merge-winner@gmail.com');
+    perform pg_temp.record('merge-shared', 'email.opened', '2026-12-16 14:00Z', 'same-open',
+        p_email => 'engagement-merge-loser@gmail.com');
+    perform pg_temp.record('merge-shared', 'email.opened', '2026-12-16 10:00Z', 'early-open',
+        p_email => 'engagement-merge-loser@gmail.com');
+    perform pg_temp.record('merge-shared', 'email.clicked', '2026-12-16 15:00Z', 'winner-click',
+        p_email => 'engagement-merge-winner@gmail.com', p_link => 'app.getconcord.ai/dashboard');
+    perform pg_temp.record('merge-shared', 'email.clicked', '2026-12-16 12:00Z', 'loser-click',
+        p_email => 'engagement-merge-loser@gmail.com', p_link => 'app.getconcord.ai/dashboard');
+    perform pg_temp.record('merge-shared', 'email.clicked', '2026-12-16 13:00Z', 'docs-click',
+        p_email => 'engagement-merge-loser@gmail.com', p_link => 'app.getconcord.ai/docs');
+    perform pg_temp.record('merge-unique', 'email.sent', '2026-12-16 09:00Z', 'sent',
+        p_email => 'engagement-merge-loser@gmail.com');
+    perform pg_temp.record('merge-missing-note', 'email.sent', '2026-12-16 09:00Z', 'sent',
+        p_email => 'engagement-merge-winner@gmail.com');
+    perform pg_temp.record('merge-missing-note', 'email.opened', '2026-12-16 10:00Z', 'opened',
+        p_email => 'engagement-merge-loser@gmail.com');
+end;
+$$;
+
+create temp table merge_fixture as
+select
+    (select contact_id from public.email_engagement where email_id = 'merge-unique') as loser_id,
+    (select c.id from public.contacts c where email_jsonb @> '[{"email":"engagement-merge-winner@gmail.com"}]') as winner_id,
+    (select note_id from public.email_engagement where email_id = 'merge-unique') as unique_note,
+    (select note_id from public.email_engagement where email_id = 'merge-shared'
+        and contact_id = (select id from public.contacts where email_jsonb @> '[{"email":"engagement-merge-loser@gmail.com"}]')) as duplicate_note,
+    (select note_id from public.email_engagement where email_id = 'merge-shared'
+        and contact_id = (select id from public.contacts where email_jsonb @> '[{"email":"engagement-merge-winner@gmail.com"}]')) as winner_note,
+    (select note_id from public.email_engagement where email_id = 'merge-missing-note'
+        and contact_id = (select id from public.contacts where email_jsonb @> '[{"email":"engagement-merge-loser@gmail.com"}]')) as fallback_note;
+delete from public.contact_notes where id = (
+    select e.note_id from public.email_engagement e join merge_fixture f on e.contact_id = f.winner_id
+    where e.email_id = 'merge-missing-note'
+);
+grant select on merge_fixture to authenticated;
+reset role;
+
+set local role authenticated;
+set local request.jwt.claim.sub = '00000000-0000-4000-8000-000000000212';
+select is(
+    (select public.merge_contacts(loser_id, winner_id) from merge_fixture),
+    (select winner_id from merge_fixture),
+    'authenticated contact merge succeeds'
+);
+select is(
+    (select count(*) from public.email_engagement where email_id in ('merge-shared', 'merge-unique')
+        and contact_id = (select winner_id from merge_fixture)),
+    2::bigint, 'moves the loser-only email and consolidates the shared email on the winner'
+);
+select is(e.note_id, f.unique_note, 'preserves the note ID for the moved email')
+from public.email_engagement e cross join merge_fixture f where e.email_id = 'merge-unique';
+select is(e.note_id, f.winner_note, 'keeps the winner note for the shared email')
+from public.email_engagement e cross join merge_fixture f where e.email_id = 'merge-shared';
+select is(
+    (select count(*) from public.contact_notes n join merge_fixture f on n.id = f.duplicate_note),
+    0::bigint, 'deletes the duplicate note'
+);
+select is(
+    (select count(*) from public.contact_notes n join merge_fixture f on n.contact_id = f.winner_id),
+    3::bigint, 'all surviving engagement notes belong to the winner'
+);
+select is(e.note_id, f.fallback_note, 'retains the loser note when the winner note was deleted')
+from public.email_engagement e cross join merge_fixture f where e.email_id = 'merge-missing-note';
+select is(open_count, 3, 'adds open counts from both contacts')
+from public.email_engagement where email_id = 'merge-shared';
+select is(first_opened_at, '2026-12-16 10:00Z'::timestamptz, 'keeps the earliest open')
+from public.email_engagement where email_id = 'merge-shared';
+select is(last_opened_at, '2026-12-16 14:00Z'::timestamptz, 'keeps the latest open')
+from public.email_engagement where email_id = 'merge-shared';
+select is(updated_at, '2026-12-16 15:00Z'::timestamptz, 'keeps the latest event timestamp')
+from public.email_engagement where email_id = 'merge-shared';
+select is(clicks, '{
+    "app.getconcord.ai/dashboard": {"count":2,"first_at":"2026-12-16T12:00:00+00:00"},
+    "app.getconcord.ai/docs": {"count":1,"first_at":"2026-12-16T13:00:00+00:00"}
+}'::jsonb, 'combines click counts and keeps first click times by link')
+from public.email_engagement where email_id = 'merge-shared';
+select is(processed_event_ids, array['docs-click','early-open','loser-click','same-open','winner-click'],
+    'keeps a deterministic union of processed event IDs')
+from public.email_engagement where email_id = 'merge-shared';
+select ok(n.text like '%Opened 3×%Clicked: app.getconcord.ai/dashboard (2×), app.getconcord.ai/docs (1×)%',
+    'renders the merged aggregate in the surviving note')
+from public.contact_notes n join merge_fixture f on n.id = f.winner_note;
+
+reset role;
+set local role service_role;
+do $$
+begin
+    perform pg_temp.record('merge-shared', 'email.opened', '2026-12-16 10:00Z', 'early-open',
+        p_email => 'engagement-merge-loser@gmail.com');
+end;
+$$;
+select is(e.open_count, 3, 'a replay to the loser address stays deduplicated after the merge')
+from public.email_engagement e where email_id = 'merge-shared';
+do $$
+begin
+    perform pg_temp.record('merge-shared', 'email.opened', '2026-12-16 16:00Z', 'new-open',
+        p_email => 'engagement-merge-loser@gmail.com');
+end;
+$$;
+select is(e.open_count, 4, 'a new event to the loser address updates the retained aggregate')
+from public.email_engagement e where email_id = 'merge-shared';
+select is(e.note_id, f.winner_note, 'post-merge events update the same note')
+from public.email_engagement e cross join merge_fixture f where email_id = 'merge-shared';
 reset role;
 
 select * from finish();

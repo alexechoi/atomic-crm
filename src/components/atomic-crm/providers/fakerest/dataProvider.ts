@@ -145,7 +145,17 @@ export const createDataProvider = ({
   authProvider,
   silent = false,
 }: CreateFakeRestDataProviderOptions = {}): CrmDataProvider => {
-  const baseDataProvider = fakeRestDataProvider(db, !silent, latency);
+  const baseDataProvider = fakeRestDataProvider(
+    {
+      ...db,
+      contact_notes: db.contact_notes.map((note) => ({
+        ...note,
+        track_activity: note.track_activity ?? true,
+      })),
+    },
+    !silent,
+    latency,
+  );
   let taskUpdateType = TASK_DONE_NOT_CHANGED;
   const getIdentity = async () =>
     authProvider?.getIdentity?.() ?? defaultAuthProvider.getIdentity?.();
@@ -599,6 +609,13 @@ export const createDataProvider = ({
       } satisfies ResourceCallbacks<Deal>,
       {
         resource: "contact_notes",
+        beforeCreate: async (params) => ({
+          ...params,
+          data: {
+            ...params.data,
+            track_activity: params.data.track_activity ?? true,
+          },
+        }),
         beforeSave: async (params) => preserveAttachmentMimeType(params),
       } satisfies ResourceCallbacks<ContactNote>,
       {
